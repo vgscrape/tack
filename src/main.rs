@@ -12,6 +12,7 @@ mod markup;
 mod model;
 mod note;
 mod paint;
+mod pics;
 mod reminders;
 mod snap;
 mod styles;

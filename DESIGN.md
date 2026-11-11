@@ -11,6 +11,7 @@
 - **One icon set:** hand-drawn inline SVG on a 16px grid, 1.5px stroke, round caps. Icons only on controls, never as decoration.
 - **Windows:** each note is its own frameless, transparent window with a 14px margin for its shadow (transparent windows get no OS shadow). Paper sizes are stored, the margin is added on top. Notes snap to screen edges and to each other with an 8px gap when dragged within 10px.
 - **Header:** 30px. All five controls sit in one group on the right (new, style, keep on top, menu, close), so each style's left side is free for its own printing: the tag's hole, the tape, the folder's cut. Double-click the header to roll the note up to it; a rolled note shows its first line.
+- **Images:** drop image files on a note or paste one with Ctrl+V. They sit full width above the text, on top of the paper's ruling like a print taped to the page. Tack copies each into `images/` beside `notes.json` (upright, long side at most 2048px, photos kept as JPEG), so moving or deleting the original changes nothing. Double-click opens one in the default viewer; hover shows its remove button. Files no note or backup uses are deleted at launch.
 - **Motion:** none on open. A reminder shakes its note twice (two 6° swings, 420ms). Fade-when-idle is a 200ms opacity change to 45%.
 
 ## Chrome tokens (notes list, menus)
@@ -31,7 +32,7 @@ Faces are all Windows 11 system fonts, so nothing is bundled.
 
 | Style | Paper | Ink and face | What makes it that thing |
 |---|---|---|---|
-| Sticky | yellow `#fff185` (or mint, sky, rose, orange, lilac) | `#2b2a26` Segoe UI Variable 15/22 | glossy adhesive band across the top, lifted bottom corners |
+| Sticky | yellow `#fff185` (or mint, sky, rose, orange, lilac; their dark pads black, forest, navy, wine, rust, plum; or any colour mixed in the picker) | `#2b2a26` Segoe UI Variable 15/22, or white gel pen `#efece3` on dark paper, whichever has more contrast | glossy adhesive band across the top, lifted bottom corners. The only style that takes any colour: the others' colours are part of what the stationery is. |
 | Index card | `#fdfdfb` | `#23262b` Ink Free 17/24 | blue rules every line, red rule under the header |
 | Legal pad | `#fbf2a3` | blue-black `#1f2a44` Segoe Print 14/24 | maroon gummed binding as the header, double red margin |
 | Engineering pad | `#eef3dd` | pencil `#2f3a2a` Bahnschrift 14.5/24 | green 12px grid, heavier every fifth line |

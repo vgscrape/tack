@@ -4,6 +4,11 @@
 //! window, native menus, new windows).
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use egui::ecolor::HsvaGamma;
 use egui::{
     Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Margin, Modifiers, Painter, PointerButton, Pos2, Rect, RichText, ScrollArea, Sense,
     Shape, Stroke, TextBuffer, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
@@ -11,9 +16,9 @@ use egui::{
 
 use crate::icons::{self, Icon};
 use crate::markup::{self, Kind, Mark};
-use crate::model::{self, Note};
+use crate::model::{self, Note, Pic};
 use crate::paint::{self, Sheet};
-use crate::reminders;
+use crate::{pics, reminders};
 use crate::styles::{self, Look, Style, with_alpha};
 
 pub const HEADER: f32 = 30.0;
@@ -27,8 +32,14 @@ const GRIP: f32 = 6.0;
 const FADE_TO: f32 = 0.45;
 const FADE_S: f32 = 0.2;
 pub const SHAKE_S: f64 = 0.42;
-/// The style picker needs a 4×4 grid of real papers; a smaller note grows while it's open.
+const NOTICE_S: f64 = 4.0;
+/// Space above each image, so a stack of them reads as separate prints.
+const IMAGE_GAP: f32 = 8.0;
+/// The style picker needs a 4×4 grid of real papers and one row of tints; a smaller note grows
+/// while it's open, and grows a row more for each further row of tints.
 const PICKER_MIN: Vec2 = vec2(268.0, 262.0);
+const TINT_ROW: f32 = 26.0;
+const TINTS_PER_ROW: usize = 6;
 const FORM_MIN: Vec2 = vec2(220.0, 190.0);
 
 pub const TACK_LIGHT: Color32 = Color32::from_rgb(0xc8, 0x41, 0x2c);
@@ -47,6 +58,32 @@ pub struct View {
     pub focus: bool,
     hover_style: Option<Style>,
     last_cursor: Option<usize>,
+    /// Mixing a custom paper colour: the grid of papers gives way to a colour field.
+    mix: Option<Mix>,
+    /// Image textures by file name; `None` when the file wouldn't load.
+    textures: HashMap<String, Option<egui::TextureHandle>>,
+    /// A short message across the bottom of the paper, until this egui time.
+    notice: Option<(String, f64)>,
+}
+
+impl View {
+    /// Shows `text` across the bottom of the note for a few seconds.
+    pub fn tell(&mut self, ctx: &egui::Context, text: impl Into<String>) {
+        self.notice = Some((text.into(), ctx.input(|i| i.time) + NOTICE_S));
+    }
+
+    /// Opens the picker on the colour mixer, starting from `paper`.
+    pub fn mix_from(&mut self, paper: Color32) {
+        self.picker = true;
+        self.mix = Some(Mix { hsv: HsvaGamma::from(paper), hex: styles::hex(paper) });
+    }
+}
+
+/// The colour being mixed, kept as hue/saturation/value so the hue holds while the colour is
+/// grey, plus the hex field's text while it's being typed in.
+struct Mix {
+    hsv: HsvaGamma,
+    hex: String,
 }
 
 pub struct Form {
@@ -68,7 +105,7 @@ pub enum Edge {
     Corner,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Act {
     Drag,
     Resize(Edge),
@@ -76,6 +113,12 @@ pub enum Act {
     /// Open the note's menu at this point, in points from the window's top-left.
     Menu(Pos2),
     List,
+    /// An image pasted with Ctrl+V, to store and add.
+    PasteImage(Arc<egui::ColorImage>),
+    /// Image files dropped on the note, to store and add.
+    DropFiles(Vec<PathBuf>),
+    /// Open one of the note's image files in the default viewer.
+    OpenImage(String),
 }
 
 pub fn rolled_height(style: Style) -> f32 {
@@ -90,7 +133,8 @@ fn shows_rolled(note: &Note, view: &View) -> bool {
 pub fn paper_size(note: &Note, view: &View) -> Vec2 {
     let mut s = vec2(note.w, if shows_rolled(note, view) { rolled_height(note.style) } else { note.h });
     if view.picker {
-        s = s.max(PICKER_MIN);
+        let rows = note.style.tints().len().div_ceil(TINTS_PER_ROW).max(1);
+        s = s.max(PICKER_MIN + vec2(0.0, (rows - 1) as f32 * TINT_ROW));
     }
     if view.form.is_some() {
         s = s.max(FORM_MIN);
@@ -107,7 +151,8 @@ fn text_id(note: &Note) -> Id {
 }
 
 /// Draws the whole note into `ui.max_rect()`, which is the window: paper plus shadow margin.
-pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64) -> Vec<Act> {
+/// `dir` is the data folder, where the note's images are.
+pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64, dir: &Path) -> Vec<Act> {
     let mut acts = Vec::new();
     let ctx = ui.ctx().clone();
     let look = note.style.look(note.tint.as_deref());
@@ -121,6 +166,10 @@ pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64) -> Vec<Act> {
     ui.multiply_opacity(opacity);
 
     keys(ui, note, view, now, &mut acts);
+    if !view.picker {
+        view.mix = None;
+    }
+    let hovering = images_in(ui, note, view, &mut acts);
     let rolled = shows_rolled(note, view);
     let show_controls = hover || view.picker;
     let title = markup::title(&note.text);
@@ -167,11 +216,25 @@ pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64) -> Vec<Act> {
         } else if view.form.is_some() {
             form(ui, note, view, body, &look, now);
         } else {
-            editor(ui, note, view, body, paper_rect, &look);
+            editor(ui, note, view, body, paper_rect, &look, dir, &mut acts);
         }
     }
 
     paint::over(&p, note.style, &sheet);
+    if !hovering.is_empty() {
+        drop_target(&p, note, &hovering, paper_rect, &look);
+    }
+    if let Some((text, until)) = view.notice.clone() {
+        let t = ctx.input(|i| i.time);
+        if t < until {
+            let bar = Rect::from_min_max(pos2(paper_rect.left(), paper_rect.bottom() - note.style.bottom_edge() - BAR), pos2(paper_rect.right(), paper_rect.bottom() - note.style.bottom_edge()));
+            p.rect_filled(bar, 0.0, with_alpha(look.ink, 0.88));
+            p.text(pos2(bar.left() + PAD, bar.center().y), Align2::LEFT_CENTER, text, FontId::new(12.0, FontFamily::Proportional), look.paper);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - t));
+        } else {
+            view.notice = None;
+        }
+    }
     header_left(&p, note, view, header, &look, rolled, show_controls, now);
     if show_controls {
         controls(ui, note, view, header, &mut acts);
@@ -375,7 +438,8 @@ fn apply(text: &str, sel: (usize, usize), cmd: Cmd) -> Option<(String, (usize, u
     }
 }
 
-fn editor(ui: &mut Ui, note: &mut Note, view: &mut View, body: Rect, paper: Rect, look: &Look) {
+#[allow(clippy::too_many_arguments)]
+fn editor(ui: &mut Ui, note: &mut Note, view: &mut View, body: Rect, paper: Rect, look: &Look, dir: &Path, acts: &mut Vec<Act>) {
     let ctx = ui.ctx().clone();
     let tid = text_id(note);
     let editable = !note.locked;
@@ -490,11 +554,17 @@ fn editor(ui: &mut Ui, note: &mut Note, view: &mut View, body: Rect, paper: Rect
     let reveal = sel.filter(|_| focused && editable).map(|(_, at)| snapshot.chars().take(at).filter(|&c| c == '\n').count());
     ScrollArea::vertical().id_salt(tid.with("scroll")).auto_shrink(false).show(&mut child, |ui| {
         let clip = ui.clip_rect();
-        // The editor puts its galley at the content's top-left plus its margin, so the ruling and
-        // the glow can be drawn first, underneath, from the same origin.
-        let origin = ui.max_rect().left_top() + vec2(PAD, 2.0);
+        // Images take the top of the scroll; the text starts below them.
+        let used = pictures_height(&note.images, ui.available_width(), ui.spacing().item_spacing.y);
+        // The editor puts its galley at its top-left plus its margin, so the ruling and the glow
+        // can be drawn first, underneath, from the same origin. The ruling goes down before the
+        // images too, so a photo sits on the paper's lines rather than under them.
+        let origin = ui.cursor().left_top() + vec2(PAD, 2.0 + used);
         let under = Painter::new(ui.ctx().clone(), ui.layer_id(), Rect::from_x_y_ranges(wide.x_range(), clip.y_range()));
         paint::rules(&under, style, look, under.clip_rect(), origin.y, line, base, 1.0);
+        if let Some(file) = pictures(ui, &mut note.images, &mut view.textures, dir, look, editable, tid) {
+            acts.push(Act::OpenImage(file));
+        }
         if let Some(glow) = glow {
             let wrap = ui.available_width() - 2.0 * PAD;
             let g = ui.fonts_mut(|f| f.layout_job(markup::layout_job(&snapshot, &glow, scale, wrap, reveal)));
@@ -511,7 +581,10 @@ fn editor(ui: &mut Ui, note: &mut Note, view: &mut View, body: Rect, paper: Rect
             // The margin goes in the frame: given a custom frame, egui ignores `.margin()`.
             .frame(Frame::NONE.inner_margin(Margin { left: PAD as i8, right: PAD as i8, top: 2, bottom: 10 }))
             .desired_width(f32::INFINITY)
-            .min_size(vec2(0.0, clip.height()))
+            // Fill what the images leave of the view, so a click anywhere below the text lands
+            // in it. Measured from the content's top, not the scrolled view, or it would grow as
+            // it scrolled.
+            .min_size(vec2(0.0, (clip.height() - used).max(0.0)))
             .layouter(&mut layouter)
             .hint_text(hint)
             .show(ui);
@@ -635,11 +708,64 @@ fn picker(ui: &mut Ui, note: &mut Note, view: &mut View, area: Rect, seed: u64) 
     p.rect_filled(panel, 6.0, desk);
     let tints = note.style.tints();
     let inner = panel.shrink(8.0);
-    let tint_row = if tints.is_empty() { 0.0 } else { 26.0 };
-    let grid = Rect::from_min_max(inner.min, pos2(inner.right(), inner.bottom() - tint_row));
+    let rows = tints.len().div_ceil(TINTS_PER_ROW);
+    let grid = Rect::from_min_max(inner.min, pos2(inner.right(), inner.bottom() - rows as f32 * TINT_ROW));
+    view.hover_style = None;
+    if view.mix.is_some() {
+        mixer(ui, note, view, grid, ink, dark);
+    } else {
+        papers(ui, note, view, grid, seed, dark);
+    }
+
+    let slot = |i: usize| {
+        let (col, row) = (i % TINTS_PER_ROW, i / TINTS_PER_ROW);
+        pos2(inner.left() + 11.0 + col as f32 * 26.0, grid.bottom() + TINT_ROW / 2.0 + row as f32 * TINT_ROW)
+    };
+    let ring = |r: &egui::Response, chosen: bool, c: Pos2| {
+        if chosen {
+            ui.painter().circle_stroke(c, 11.0, Stroke::new(1.6, tack_color(dark)));
+        } else if r.hovered() {
+            ui.painter().circle_stroke(c, 11.0, Stroke::new(1.0, with_alpha(ink, 0.4)));
+        }
+    };
+    for (i, t) in tints.iter().enumerate() {
+        let c = slot(i);
+        let r = ui.interact(Rect::from_center_size(c, vec2(22.0, 22.0)), text_id(note).with(("tint", i)), Sense::click()).on_hover_text(t.name);
+        ui.painter().circle_filled(c, 8.5, t.paper);
+        ui.painter().circle_stroke(c, 8.5, Stroke::new(1.0, with_alpha(ink, 0.2)));
+        ring(&r, note.tint.as_deref() == Some(t.id), c);
+        if r.clicked() {
+            note.tint = Some(t.id.to_owned());
+            view.picker = false;
+        }
+    }
+    if note.style.mixes() {
+        // Beside the presets, halfway down their rows: a hue wheel, filled with the custom colour
+        // once there is one.
+        let c = pos2(slot(TINTS_PER_ROW - 1).x + 34.0, grid.bottom() + rows as f32 * TINT_ROW / 2.0);
+        let r = ui.interact(Rect::from_center_size(c, vec2(26.0, 26.0)), text_id(note).with("mix"), Sense::click()).on_hover_text("Any colour");
+        let custom = note.tint.as_deref().and_then(styles::parse_hex);
+        hue_wheel(ui.painter(), c, 10.0, 3.5);
+        if let Some(col) = custom {
+            ui.painter().circle_filled(c, 6.0, col);
+        }
+        ring(&r, custom.is_some() || view.mix.is_some(), c);
+        let r = r.on_hover_cursor(CursorIcon::PointingHand);
+        if r.clicked() {
+            if view.mix.is_some() {
+                view.mix = None;
+            } else {
+                view.mix_from(note.style.paper_of(note.tint.as_deref()).unwrap_or(Color32::WHITE));
+            }
+        }
+    }
+}
+
+/// The sixteen papers, 4×4.
+fn papers(ui: &Ui, note: &mut Note, view: &mut View, grid: Rect, seed: u64, dark: bool) {
+    let p = ui.painter();
     let gap = 6.0;
     let cell = vec2((grid.width() - 3.0 * gap) / 4.0, (grid.height() - 3.0 * gap) / 4.0);
-    view.hover_style = None;
     for (i, style) in styles::ALL.into_iter().enumerate() {
         let (col, row) = ((i % 4) as f32, (i / 4) as f32);
         let rect = Rect::from_min_size(grid.min + vec2(col * (cell.x + gap), row * (cell.y + gap)), cell);
@@ -660,25 +786,254 @@ fn picker(ui: &mut Ui, note: &mut Note, view: &mut View, area: Rect, seed: u64) 
             }
         }
     }
-    if !tints.is_empty() {
-        let y = inner.bottom() - tint_row / 2.0;
-        for (i, t) in tints.iter().enumerate() {
-            let c = pos2(inner.left() + 11.0 + i as f32 * 26.0, y);
-            let r = ui.interact(Rect::from_center_size(c, vec2(22.0, 22.0)), text_id(note).with(("tint", i)), Sense::click()).on_hover_text(t.name);
-            let p = ui.painter();
-            p.circle_filled(c, 8.5, t.paper);
-            p.circle_stroke(c, 8.5, Stroke::new(1.0, with_alpha(ink, 0.2)));
-            if note.tint.as_deref() == Some(t.id) {
-                p.circle_stroke(c, 11.0, Stroke::new(1.6, tack_color(dark)));
-            } else if r.hovered() {
-                p.circle_stroke(c, 11.0, Stroke::new(1.0, with_alpha(ink, 0.4)));
-            }
-            if r.clicked() {
-                note.tint = Some(t.id.to_owned());
-                view.picker = false;
+}
+
+/// A ring of hues, for the "any colour" swatch.
+fn hue_wheel(p: &Painter, c: Pos2, r: f32, width: f32) {
+    const SEGMENTS: usize = 24;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=SEGMENTS {
+        let t = i as f32 / SEGMENTS as f32;
+        let (sin, cos) = (t * std::f32::consts::TAU).sin_cos();
+        let col = Color32::from(HsvaGamma { h: t, s: 0.75, v: 1.0, a: 1.0 });
+        mesh.colored_vertex(c + vec2(cos, sin) * r, col);
+        mesh.colored_vertex(c + vec2(cos, sin) * (r - width), col);
+        if i > 0 {
+            let k = (2 * i) as u32;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k + 1, k);
+        }
+    }
+    p.add(mesh);
+}
+
+/// Mixing a custom paper: saturation and brightness in a field, hue in a strip beside it, then
+/// the paper as it will look with its pen, its hex code (typed or read), and Done.
+fn mixer(ui: &mut Ui, note: &mut Note, view: &mut View, grid: Rect, ink: Color32, dark: bool) {
+    let tid = text_id(note);
+    let Some(mix) = view.mix.as_mut() else { return };
+    const SIDE: f32 = 64.0;
+    const STRIP: f32 = 16.0;
+    const GAP: f32 = 8.0;
+    let field = Rect::from_min_max(grid.min, pos2(grid.right() - SIDE - STRIP - 2.0 * GAP, grid.bottom()));
+    let strip = Rect::from_min_size(pos2(field.right() + GAP, grid.top()), vec2(STRIP, grid.height()));
+    let side = Rect::from_min_max(pos2(strip.right() + GAP, grid.top()), grid.max);
+    let mut changed = false;
+
+    // Saturation runs left to right and value bottom to top, in a mesh fine enough that the
+    // vertex blending reads as smooth.
+    const N: usize = 12;
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=N {
+        for i in 0..=N {
+            let (s, v) = (i as f32 / N as f32, 1.0 - j as f32 / N as f32);
+            let at = pos2(field.left() + s * field.width(), field.top() + (1.0 - v) * field.height());
+            mesh.colored_vertex(at, Color32::from(HsvaGamma { s, v, a: 1.0, ..mix.hsv }));
+            if i > 0 && j > 0 {
+                let k = (j * (N + 1) + i) as u32;
+                let w = (N + 1) as u32;
+                mesh.add_triangle(k - w - 1, k - w, k);
+                mesh.add_triangle(k - w - 1, k - 1, k);
             }
         }
     }
+    let p = ui.painter().clone();
+    p.add(mesh);
+    p.rect_stroke(field, 2.0, Stroke::new(1.0, with_alpha(ink, 0.2)), egui::StrokeKind::Outside);
+    let r = ui.interact(field, tid.with("mix-field"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::Crosshair);
+    if (r.dragged() || r.clicked())
+        && let Some(at) = r.interact_pointer_pos()
+    {
+        mix.hsv.s = ((at.x - field.left()) / field.width()).clamp(0.0, 1.0);
+        mix.hsv.v = 1.0 - ((at.y - field.top()) / field.height()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    let dot = pos2(field.left() + mix.hsv.s * field.width(), field.top() + (1.0 - mix.hsv.v) * field.height());
+    p.circle_stroke(dot, 5.0, Stroke::new(2.0, Color32::WHITE));
+    p.circle_stroke(dot, 6.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
+
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=N * 2 {
+        let t = i as f32 / (N * 2) as f32;
+        let col = Color32::from(HsvaGamma { h: t, s: 1.0, v: 1.0, a: 1.0 });
+        let y = strip.top() + t * strip.height();
+        mesh.colored_vertex(pos2(strip.left(), y), col);
+        mesh.colored_vertex(pos2(strip.right(), y), col);
+        if i > 0 {
+            let k = (2 * i) as u32;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k + 1, k);
+        }
+    }
+    p.add(mesh);
+    let r = ui.interact(strip.expand2(vec2(3.0, 0.0)), tid.with("mix-hue"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeVertical);
+    if (r.dragged() || r.clicked())
+        && let Some(at) = r.interact_pointer_pos()
+    {
+        mix.hsv.h = ((at.y - strip.top()) / strip.height()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    let y = strip.top() + mix.hsv.h * strip.height();
+    let notch = Rect::from_center_size(pos2(strip.center().x, y), vec2(STRIP + 4.0, 5.0));
+    p.rect_stroke(notch, 2.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Middle);
+    p.rect_stroke(notch.expand(1.5), 3.0, Stroke::new(1.0, Color32::from_black_alpha(140)), egui::StrokeKind::Middle);
+
+    let colour = Color32::from(HsvaGamma { a: 1.0, ..mix.hsv });
+    let swatch = Rect::from_min_size(side.min, vec2(side.width(), 48.0));
+    p.rect_filled(swatch, 3.0, colour);
+    p.rect_stroke(swatch, 3.0, Stroke::new(1.0, with_alpha(ink, 0.2)), egui::StrokeKind::Outside);
+    p.text(swatch.center(), Align2::CENTER_CENTER, "Aa", FontId::new(18.0, FontFamily::Name("segoe-var".into())), styles::ink_on(colour));
+
+    let hex_id = tid.with("mix-hex");
+    let typing = ui.ctx().memory(|m| m.has_focus(hex_id));
+    let field_rect = Rect::from_min_size(pos2(side.left(), swatch.bottom() + 8.0), vec2(side.width(), 24.0));
+    p.rect_filled(field_rect, 3.0, if dark { Color32::from_rgb(0x27, 0x28, 0x2c) } else { Color32::WHITE });
+    p.rect_stroke(field_rect, 3.0, Stroke::new(1.0, if typing { tack_color(dark) } else { with_alpha(ink, 0.2) }), egui::StrokeKind::Inside);
+    let out = ui.put(
+        field_rect,
+        TextEdit::singleline(&mut mix.hex)
+            .id(hex_id)
+            .font(FontId::new(12.0, FontFamily::Name("consolas".into())))
+            .text_color(ink)
+            .char_limit(7)
+            // The margin goes in the frame: given a custom frame, egui ignores `.margin()`.
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(5, 4))),
+    );
+    if out.changed() {
+        let typed = mix.hex.trim();
+        let typed = if typed.starts_with('#') { typed.to_owned() } else { format!("#{typed}") };
+        if let Some(c) = styles::parse_hex(&typed) {
+            mix.hsv = HsvaGamma::from(c);
+            note.tint = Some(styles::hex(c));
+        }
+    }
+    if changed {
+        let c = Color32::from(HsvaGamma { a: 1.0, ..mix.hsv });
+        note.tint = Some(styles::hex(c));
+        mix.hex = styles::hex(c);
+    } else if !typing && !out.changed() {
+        mix.hex = styles::hex(colour);
+    }
+
+    let done = Rect::from_min_max(pos2(side.left(), side.bottom() - 26.0), side.max);
+    if text_button(ui, done, tid.with("mix-done"), "Done", Color32::WHITE, tack_color(dark), with_alpha(tack_color(dark), 0.85)).clicked() {
+        view.picker = false;
+    }
+}
+
+/// Pasted and dropped images become `Act`s for the window shell to store; a locked note or a
+/// drop with no image in it says why nothing happened. Returns the files being dragged over the
+/// note right now, for the drop target.
+fn images_in(ui: &Ui, note: &Note, view: &mut View, acts: &mut Vec<Act>) -> Vec<PathBuf> {
+    let (pasted, dropped, hovering) = ui.input(|i| {
+        let pasted: Vec<Arc<egui::ColorImage>> = i.events.iter().filter_map(|e| if let egui::Event::PasteImage(img) = e { Some(img.clone()) } else { None }).collect();
+        let dropped: Vec<PathBuf> = i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect();
+        let hovering: Vec<PathBuf> = i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect();
+        (pasted, dropped, hovering)
+    });
+    if pasted.is_empty() && dropped.is_empty() {
+        return hovering;
+    }
+    if note.locked {
+        view.tell(ui.ctx(), "Unlock the note to add images");
+        return hovering;
+    }
+    acts.extend(pasted.into_iter().map(Act::PasteImage));
+    let (images, other): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| pics::is_image(p));
+    if !other.is_empty() {
+        view.tell(ui.ctx(), "Only images can go on a note");
+    }
+    if !images.is_empty() {
+        acts.push(Act::DropFiles(images));
+    }
+    hovering
+}
+
+/// While files are dragged over the note: a dashed target over the body, saying what a drop does.
+fn drop_target(p: &Painter, note: &Note, hovering: &[PathBuf], paper: Rect, look: &Look) {
+    let label = if note.locked {
+        "Locked"
+    } else if hovering.iter().any(|f| pics::is_image(f)) {
+        "Drop to add"
+    } else {
+        "Images only"
+    };
+    let area = Rect::from_min_max(pos2(paper.left() + 6.0, paper.top() + HEADER + 4.0), pos2(paper.right() - 6.0, paper.bottom() - note.style.bottom_edge() - 6.0));
+    if !area.is_positive() {
+        return;
+    }
+    p.rect_filled(area, 4.0, with_alpha(look.paper, 0.9));
+    let path = [area.left_top(), area.right_top(), area.right_bottom(), area.left_bottom(), area.left_top()];
+    p.extend(Shape::dashed_line(&path, Stroke::new(1.5, look.chrome), 6.0, 4.0));
+    p.text(area.center(), Align2::CENTER_CENTER, label, FontId::new(15.0, FontFamily::Proportional), look.ink);
+}
+
+/// The note's images, full width above the text. Hovering one shows its remove button (not on a
+/// locked note); double-clicking opens it. Returns the file to open.
+fn pictures(ui: &mut Ui, images: &mut Vec<Pic>, textures: &mut HashMap<String, Option<egui::TextureHandle>>, dir: &Path, look: &Look, editable: bool, id: Id) -> Option<String> {
+    let clip = ui.clip_rect();
+    let width = picture_width(ui.available_width());
+    let mut remove = None;
+    let mut open = None;
+    for (i, pic) in images.iter().enumerate() {
+        let h = picture_height(pic, width);
+        let (slot, r) = ui.allocate_exact_size(vec2(ui.available_width(), h + IMAGE_GAP), Sense::click());
+        let rect = Rect::from_min_size(slot.min + vec2(PAD, IMAGE_GAP), vec2(width, h));
+        if !clip.intersects(rect) {
+            continue;
+        }
+        let texture = textures.entry(pic.file.clone()).or_insert_with(|| texture(ui.ctx(), dir, pic));
+        match texture {
+            Some(t) => egui::Image::new(egui::load::SizedTexture::new(t.id(), rect.size())).corner_radius(2).paint_at(ui, rect),
+            None => {
+                ui.painter().rect_filled(rect, 2.0, with_alpha(look.ink, 0.06));
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Image missing", FontId::new(12.0, FontFamily::Proportional), look.chrome);
+            }
+        }
+        ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, with_alpha(look.ink, 0.14)), egui::StrokeKind::Outside);
+        if r.on_hover_text("Double-click to open").double_clicked() {
+            open = Some(pic.file.clone());
+        }
+        // By pointer position, not the image's hover: the button covers the image, and hovering
+        // the button would otherwise hide it.
+        if editable && ui.rect_contains_pointer(rect) {
+            let c = rect.right_top() + vec2(-15.0, 15.0);
+            let b = ui.interact(Rect::from_center_size(c, vec2(24.0, 24.0)), id.with(("unpin", i)), Sense::click()).on_hover_text("Remove image");
+            ui.painter().circle_filled(c, 11.0, Color32::from_black_alpha(if b.hovered() { 190 } else { 130 }));
+            icons::draw(ui.painter(), Icon::Close, c, 14.0, Color32::WHITE, false);
+            if b.clicked() {
+                remove = Some(i);
+            }
+        }
+    }
+    if let Some(i) = remove {
+        let gone = images.remove(i);
+        textures.remove(&gone.file);
+    }
+    open
+}
+
+fn picture_width(available: f32) -> f32 {
+    (available - 2.0 * PAD).max(1.0)
+}
+
+fn picture_height(pic: &Pic, width: f32) -> f32 {
+    (width * pic.h as f32 / pic.w as f32).round().max(1.0)
+}
+
+/// How far down the text starts: what `pictures` will allocate, known before it draws. `spacing`
+/// is the gap egui leaves after each allocation.
+fn pictures_height(images: &[Pic], available: f32, spacing: f32) -> f32 {
+    let width = picture_width(available);
+    images.iter().map(|p| picture_height(p, width) + IMAGE_GAP + spacing).sum()
+}
+
+fn texture(ctx: &egui::Context, dir: &Path, pic: &Pic) -> Option<egui::TextureHandle> {
+    let (w, h, rgba) = pics::load(dir, pic).ok()?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    // Mipmaps: a 2048px image shown 240px wide shimmers and aliases without them.
+    let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    Some(ctx.load_texture(pic.file.as_str(), image, options))
 }
 
 fn text_button(ui: &Ui, rect: Rect, id: Id, label: &str, color: Color32, fill: Color32, hover: Color32) -> egui::Response {

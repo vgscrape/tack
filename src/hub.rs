@@ -93,6 +93,14 @@ fn meta(note: &Note, now: i64, trash: bool) -> String {
     if total > 0 {
         parts.push(format!("{done} of {total} done"));
     }
+    // A note with no text is already named for its images.
+    if !markup::title(&note.text).is_empty() {
+        match note.images.len() {
+            0 => {}
+            1 => parts.push("1 image".to_owned()),
+            n => parts.push(format!("{n} images")),
+        }
+    }
     if let Some(at) = note.remind_at {
         parts.push(format!("Reminder {}", reminders::describe(at, now)));
     }
@@ -235,7 +243,11 @@ pub fn ui(ui: &mut Ui, hub: &mut Hub, f: &Facts, now: i64) -> Vec<HubAct> {
             let buttons = if hovered { if hub.trash { 72.0 } else { 40.0 } } else { 0.0 };
             let clip = ui.painter().with_clip_rect(Rect::from_min_max(pos2(text_left, row.top()), pos2(row.right() - PAD - buttons, row.bottom())).intersect(ui.clip_rect()));
             let name = markup::title(&note.text);
-            let (name, color) = if name.is_empty() { ("Empty note".to_owned(), t.mute) } else { (name, t.ink) };
+            let (name, color) = match (name.is_empty(), note.images_label()) {
+                (false, _) => (name, t.ink),
+                (true, Some(label)) => (label, t.ink),
+                (true, None) => ("Empty note".to_owned(), t.mute),
+            };
             clip.text(pos2(text_left, row.top() + 10.0), Align2::LEFT_TOP, name, text_font(14.0), color);
             clip.text(pos2(text_left, row.top() + 31.0), Align2::LEFT_TOP, meta(note, now, hub.trash), text_font(11.0), t.mute);
             ui.painter().hline(row.left() + text_left - row.left()..=row.right(), row.bottom() - 0.5, Stroke::new(1.0, t.line));

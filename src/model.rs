@@ -42,6 +42,28 @@ pub struct Note {
     pub created_at: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
+    /// Shown above the text, in this order.
+    pub images: Vec<Pic>,
+}
+
+/// An image on a note: its file in the data folder's images/ and its size in pixels, so the note
+/// can lay out before the file is decoded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pic {
+    pub file: String,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Pic {
+    /// A stored name is only ever Tack's own `<id>.<ext>`: no folders, so a hand-edited notes file
+    /// can't point a note at a file outside images/.
+    fn from_value(v: &Value) -> Option<Pic> {
+        let file = v.get("file")?.as_str()?;
+        let safe = !file.is_empty() && file.len() <= 64 && !file.starts_with('.') && file.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+        let side = |k: &str| v.get(k)?.as_u64().filter(|&n| (1..=100_000).contains(&n)).map(|n| n as u32);
+        safe.then(|| Some(Pic { file: file.to_owned(), w: side("w")?, h: side("h")? })).flatten()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +130,7 @@ impl Note {
             created_at: now,
             updated_at: now,
             deleted_at: None,
+            images: Vec::new(),
         }
     }
 
@@ -140,6 +163,7 @@ impl Note {
             created_at,
             updated_at: int("updatedAt").unwrap_or(created_at),
             deleted_at: int("deletedAt"),
+            images: v.get("images").and_then(Value::as_array).map(|a| a.iter().filter_map(Pic::from_value).collect()).unwrap_or_default(),
         }
     }
 
@@ -150,11 +174,22 @@ impl Note {
             "rolled": self.rolled, "onTop": self.on_top, "fade": self.fade, "locked": self.locked,
             "textScale": self.text_scale, "remindAt": self.remind_at, "open": self.open,
             "createdAt": self.created_at, "updatedAt": self.updated_at, "deletedAt": self.deleted_at,
+            "images": self.images.iter().map(|p| json!({ "file": p.file, "w": p.w, "h": p.h })).collect::<Vec<_>>(),
         })
     }
 
+    /// What to call a note that has images but no text.
+    pub fn images_label(&self) -> Option<String> {
+        match self.images.len() {
+            0 => None,
+            1 => Some("Image".to_owned()),
+            n => Some(format!("{n} images")),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        crate::markup::to_plain(&self.text).chars().all(|c| c.is_whitespace() || c == '☐' || c == '☑')
+        self.images.is_empty()
+            && crate::markup::to_plain(&self.text).chars().all(|c| c.is_whitespace() || c == '☐' || c == '☑')
     }
 
     pub fn set_style(&mut self, style: Style, tint: Option<&str>) {
@@ -209,7 +244,7 @@ pub fn to_json(store: &Store) -> String {
         .expect("notes are plain JSON values")
 }
 
-fn backups_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+pub fn backups_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let backups = dir.join(BACKUP_DIR);
     if !backups.exists() {
         return Ok(Vec::new());
@@ -322,6 +357,21 @@ mod tests {
         assert_eq!(n.remind_at, None);
         assert!(n.open);
         assert_eq!(n.created_at, now());
+    }
+
+    #[test]
+    fn images_keep_only_safe_names_and_sizes() {
+        let v = json!({ "id": "a", "text": "", "images": [
+            { "file": "1a2b-c3.png", "w": 640, "h": 480 },
+            { "file": "..\\..\\secret.png", "w": 1, "h": 1 },
+            { "file": "sub/x.png", "w": 1, "h": 1 },
+            { "file": "ok.jpg", "w": 0, "h": 5 },
+            "junk"
+        ] });
+        let n = Note::from_value(&v, now());
+        assert_eq!(n.images, vec![Pic { file: "1a2b-c3.png".into(), w: 640, h: 480 }]);
+        assert!(!n.is_empty(), "a note holding only an image isn't blank");
+        assert_eq!(Note::from_value(&n.to_value(), now()), n);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::hub::{self, Hub, HubAct};
 use crate::markup::{self, Mark};
 use crate::model::{self, Note, PAPER_MAX, PAPER_MIN, Store};
 use crate::note::{self, Act, Cmd, Edge, MARGIN};
-use crate::{fonts, icon, reminders, win};
+use crate::{fonts, icon, pics, reminders, win};
 
 /// Saves come this long after the first unsaved change, so a burst of typing is one write.
 const SAVE_AFTER: Duration = Duration::from_millis(600);
@@ -127,6 +127,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let now = now_ms();
     let loaded = model::load(&dir, now)?;
+    // Images no note or backup uses: removed from a note, or on notes purged from the trash. Not
+    // after a recovery, when the set-aside notes file may still need its images. A failed sweep
+    // only leaves files behind, so it doesn't stop Tack opening.
+    if loaded.recovered.is_none()
+        && let Err(e) = pics::sweep(&dir, &loaded.store, now)
+    {
+        eprintln!("tack: couldn't clear unused images: {e}");
+    }
     let mut app = App {
         dir,
         store: loaded.store,
@@ -335,8 +343,11 @@ impl App {
         let gl = self.gl.as_ref().expect("GL is set up in resumed");
         let note = &mut self.store.notes[k];
         let nw = &mut self.notes[i];
+        let dir = &self.dir;
         let mut acts = Vec::new();
-        nw.gui.run(|ui| acts = note::ui(ui, note, &mut nw.view, now));
+        // Extended, not assigned: when egui runs a second pass it has already taken the frame's
+        // events, so a paste or a drop only shows up in the first.
+        nw.gui.run(|ui| acts.extend(note::ui(ui, note, &mut nw.view, now, dir)));
         let paper = note::paper_size(note, &nw.view);
         let t = nw.gui.ctx.input(|inp| inp.time);
         let reach = ((MARGIN - 2.0) / paper.y.max(paper.x / 2.0)).clamp(0.0, 1.0).asin();
@@ -390,10 +401,52 @@ impl App {
                 Act::List => self.open_hub(el),
                 Act::Menu(at) if !closing => self.note_menu(&id, at),
                 Act::Menu(_) => {}
+                Act::PasteImage(img) => {
+                    let [w, h] = img.size;
+                    let rgba = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+                    let got = pics::import_rgba(&self.dir, w as u32, h as u32, rgba, now).map_err(|e| e.to_string());
+                    self.add_images(&id, vec![got]);
+                }
+                Act::DropFiles(paths) => {
+                    let got = paths.iter().map(|p| pics::import_file(&self.dir, p, now).map_err(|e| format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy()))).collect();
+                    self.add_images(&id, got);
+                }
+                Act::OpenImage(file) => {
+                    if let Err(e) = win::open(&self.dir.join(pics::DIR).join(&file)) {
+                        self.tell(&id, format!("Couldn't open the image: {e}"));
+                    }
+                }
             }
         }
         if closing && let Some(i) = self.win_index(&id) {
             self.close_note_window(i);
+        }
+    }
+
+    /// Puts stored images on a note, after the ones it has. The first failure is shown on the note.
+    fn add_images(&mut self, id: &str, got: Vec<Result<model::Pic, String>>) {
+        let Some(k) = self.note_index(id) else { return };
+        let (ok, failed): (Vec<_>, Vec<_>) = got.into_iter().partition(Result::is_ok);
+        if !ok.is_empty() {
+            let note = &mut self.store.notes[k];
+            note.images.extend(ok.into_iter().flatten());
+            note.updated_at = now_ms();
+            self.dirty();
+            self.redraw_hub();
+        }
+        if let Some(Err(e)) = failed.into_iter().next() {
+            self.tell(id, format!("Couldn't add the image: {e}"));
+        }
+        if let Some(i) = self.win_index(id) {
+            self.notes[i].gui.window.request_redraw();
+        }
+    }
+
+    fn tell(&mut self, id: &str, text: String) {
+        if let Some(i) = self.win_index(id) {
+            let nw = &mut self.notes[i];
+            nw.view.tell(&nw.gui.ctx, text);
+            nw.gui.window.request_redraw();
         }
     }
 
@@ -857,7 +910,10 @@ impl App {
 
 fn title_of(note: &Note) -> String {
     let t = markup::title(&note.text);
-    if t.is_empty() { "Tack note".to_owned() } else { t }
+    if !t.is_empty() {
+        return t;
+    }
+    note.images_label().unwrap_or_else(|| "Tack note".to_owned())
 }
 
 /// Lifts a window above others without leaving it always-on-top.

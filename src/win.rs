@@ -1,5 +1,6 @@
 //! The few things winit doesn't cover: the cursor in screen pixels while dragging, each monitor's
-//! work area (the screen minus the taskbar), start-with-Windows, one running copy, and a beep.
+//! work area (the screen minus the taskbar), start-with-Windows, one running copy, a beep, and
+//! opening a file in its default program.
 use std::io;
 use std::path::Path;
 
@@ -9,7 +10,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
 use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForSingleObject};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, MB_ICONASTERISK};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, MB_ICONASTERISK, SW_SHOWNORMAL};
 
 use crate::geometry::Rect;
 
@@ -84,6 +86,15 @@ pub fn set_startup(on: bool) -> io::Result<()> {
         }
     };
     if err == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error(err as i32)) }
+}
+
+/// Opens `path` in whatever program Windows has for its type, as a double-click in Explorer would.
+pub fn open(path: &Path) -> io::Result<()> {
+    let file = wide(&path.to_string_lossy());
+    let verb = wide("open");
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // ShellExecute's odd contract: a value above 32 is success, anything else an error code.
+    if r as usize > 32 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 pub fn beep() {

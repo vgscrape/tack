@@ -47,14 +47,26 @@ pub struct Tint {
     pub paper: Color32,
 }
 
-const STICKY_TINTS: [Tint; 6] = [
+/// Six pastels, then the dark pad of each (black sticky notes are written on in white gel pen).
+/// The picker lays them out in two rows, so each dark one sits under its light one.
+const STICKY_TINTS: [Tint; 12] = [
     Tint { id: "yellow", name: "Yellow", paper: Color32::from_rgb(0xff, 0xf1, 0x85) },
     Tint { id: "mint", name: "Mint", paper: Color32::from_rgb(0xc9, 0xf2, 0xc7) },
     Tint { id: "sky", name: "Sky", paper: Color32::from_rgb(0xbf, 0xe3, 0xf7) },
     Tint { id: "rose", name: "Rose", paper: Color32::from_rgb(0xff, 0xc9, 0xde) },
     Tint { id: "orange", name: "Orange", paper: Color32::from_rgb(0xff, 0xcf, 0x8a) },
     Tint { id: "lilac", name: "Lilac", paper: Color32::from_rgb(0xdc, 0xcc, 0xf7) },
+    Tint { id: "black", name: "Black", paper: Color32::from_rgb(0x25, 0x26, 0x2a) },
+    Tint { id: "forest", name: "Forest", paper: Color32::from_rgb(0x23, 0x46, 0x3a) },
+    Tint { id: "navy", name: "Navy", paper: Color32::from_rgb(0x1f, 0x35, 0x57) },
+    Tint { id: "wine", name: "Wine", paper: Color32::from_rgb(0x5c, 0x21, 0x31) },
+    Tint { id: "rust", name: "Rust", paper: Color32::from_rgb(0x7a, 0x35, 0x18) },
+    Tint { id: "plum", name: "Plum", paper: Color32::from_rgb(0x45, 0x28, 0x4f) },
 ];
+
+/// Sticky ink: graphite on light paper, white gel pen on dark.
+const INK_DARK: Color32 = Color32::from_rgb(0x2b, 0x2a, 0x26);
+const INK_LIGHT: Color32 = Color32::from_rgb(0xef, 0xec, 0xe3);
 
 /// Aero glass comes in the six panels of the user's reference picture; `paint.rs` gives each its
 /// own motif (wave, lime, orange, horizon, grapes, leaf).
@@ -114,6 +126,39 @@ pub fn with_alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0).round() as u8)
 }
 
+/// A custom paper colour as stored in a note's tint: `#rrggbb`.
+pub fn parse_hex(s: &str) -> Option<Color32> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(rgb(v))
+}
+
+pub fn hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+/// WCAG relative luminance.
+fn luminance(c: Color32) -> f32 {
+    let lin = |u: u8| {
+        let c = f32::from(u) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// Whichever of the two sticky inks reads better on `paper`, by WCAG contrast ratio, so any
+/// colour picked by hand gets a legible pen.
+pub fn ink_on(paper: Color32) -> Color32 {
+    let contrast = |a: Color32, b: Color32| {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    };
+    if contrast(paper, INK_DARK) >= contrast(paper, INK_LIGHT) { INK_DARK } else { INK_LIGHT }
+}
+
 impl Style {
     pub fn id(self) -> &'static str {
         match self {
@@ -169,11 +214,29 @@ impl Style {
         }
     }
 
-    /// A known tint for this style, else its first, else none.
+    /// Whether the paper also takes any colour, stored as `#rrggbb`. Only Sticky: the other
+    /// styles' colours are part of what the stationery is.
+    pub fn mixes(self) -> bool {
+        self == Style::Sticky
+    }
+
+    /// A known tint for this style (or a custom colour, where it mixes), else its first, else none.
     pub fn tint_for(self, tint: Option<&str>) -> Option<String> {
         let tints = self.tints();
         let first = tints.first()?;
+        if self.mixes()
+            && let Some(c) = tint.and_then(parse_hex)
+        {
+            return Some(hex(c));
+        }
         Some(tints.iter().find(|t| Some(t.id) == tint).unwrap_or(first).id.to_owned())
+    }
+
+    /// The paper colour a tint gives this style.
+    pub fn paper_of(self, tint: Option<&str>) -> Option<Color32> {
+        let tints = self.tints();
+        let custom = tint.filter(|_| self.mixes()).and_then(parse_hex);
+        custom.or_else(|| tints.iter().find(|t| Some(t.id) == tint).or(tints.first()).map(|t| t.paper))
     }
 
     pub fn look(self, tint: Option<&str>) -> Look {
@@ -198,8 +261,8 @@ impl Style {
         };
         match self {
             Style::Sticky => {
-                let paper = STICKY_TINTS.iter().find(|t| Some(t.id) == tint).unwrap_or(&STICKY_TINTS[0]).paper;
-                Look { weight: Some(400.0), radius: 1.0, ..base(paper, rgb(0x2b2a26), "segoe-var", 15.0, 22.0, Bold::Weight(700.0)) }
+                let paper = self.paper_of(tint).unwrap_or(STICKY_TINTS[0].paper);
+                Look { weight: Some(400.0), radius: 1.0, ..base(paper, ink_on(paper), "segoe-var", 15.0, 22.0, Bold::Weight(700.0)) }
             }
             Style::Index => Look { rule: Some(rgb(0xa9c8e8)), ..base(rgb(0xfdfdfb), rgb(0x23262b), "ink-free", 17.0, 24.0, Bold::Marker(Color32::from_rgba_unmultiplied(255, 222, 51, 150))) },
             Style::Legal => Look {
@@ -314,5 +377,26 @@ mod tests {
         assert_eq!(Style::Receipt.tint_for(Some("mint")), None);
         assert_eq!(Style::Aero.tint_for(Some("grape")).as_deref(), Some("grape"));
         assert_eq!(Style::Aero.tint_for(Some("mint")).as_deref(), Some("aqua"));
+    }
+
+    #[test]
+    fn sticky_takes_any_colour_and_others_do_not() {
+        assert_eq!(Style::Sticky.tint_for(Some("#1F3557")).as_deref(), Some("#1f3557"));
+        assert_eq!(Style::Sticky.tint_for(Some("#12345")).as_deref(), Some("yellow"));
+        assert_eq!(Style::Sticky.tint_for(Some("#12345g")).as_deref(), Some("yellow"));
+        assert_eq!(Style::Aero.tint_for(Some("#1f3557")).as_deref(), Some("aqua"));
+        assert_eq!(Style::Sticky.look(Some("#1f3557")).paper, Color32::from_rgb(0x1f, 0x35, 0x57));
+    }
+
+    #[test]
+    fn dark_papers_get_the_light_pen() {
+        for t in &STICKY_TINTS[..6] {
+            assert_eq!(Style::Sticky.look(Some(t.id)).ink, INK_DARK, "{}", t.name);
+        }
+        for t in &STICKY_TINTS[6..] {
+            assert_eq!(Style::Sticky.look(Some(t.id)).ink, INK_LIGHT, "{}", t.name);
+        }
+        assert_eq!(ink_on(Color32::WHITE), INK_DARK);
+        assert_eq!(ink_on(Color32::BLACK), INK_LIGHT);
     }
 }
