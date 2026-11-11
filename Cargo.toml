@@ -1,0 +1,24 @@
+[package]
+name = "tack"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4.45"
+egui = "0.37.0"
+egui-winit = { version = "0.37.0", default-features = false, features = ["clipboard", "links"] }
+egui_glow = { version = "0.37.0", features = ["winit", "clipboard"] }
+global-hotkey = "0.10.0"
+glutin = "0.32"
+glutin-winit = "0.5"
+png = "0.18.1"
+rfd = "0.18.0"
+serde_json = "1.0.154"
+tray-icon = "0.26.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Registry", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_Security"] }
+
+# One small exe to copy into place; build time doesn't matter for the release.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
