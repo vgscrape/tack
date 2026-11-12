@@ -12,6 +12,7 @@
 - **Windows:** each note is its own frameless, transparent window with a 14px margin for its shadow (transparent windows get no OS shadow). Paper sizes are stored, the margin is added on top. Notes snap to screen edges and to each other with an 8px gap when dragged within 10px.
 - **Header:** 30px. All five controls sit in one group on the right (new, style, keep on top, menu, close), so each style's left side is free for its own printing: the tag's hole, the tape, the folder's cut. Double-click the header to roll the note up to it; a rolled note shows its first line.
 - **Images:** drop image files on a note or paste one with Ctrl+V. They sit full width above the text, on top of the paper's ruling like a print taped to the page. Tack copies each into `images/` beside `notes.json` (upright, long side at most 2048px, photos kept as JPEG), so moving or deleting the original changes nothing. Double-click opens one in the default viewer; hover shows its remove button. Files no note or backup uses are deleted at launch.
+- **Save as Word document** (note menu): a .docx with the images first, then the text with its formatting, checkboxes, bullets and links, in the paper's font. Ink and paper colours stay behind so a dark pad prints legibly. Images fit 6 × 4 inches, so a landscape and a portrait share a page.
 - **Motion:** none on open. A reminder shakes its note twice (two 6° swings, 420ms). Fade-when-idle is a 200ms opacity change to 45%.
 
 ## Chrome tokens (notes list, menus)

@@ -15,7 +15,7 @@ use crate::hub::{self, Hub};
 use crate::model::{DAY_MS, Note, Pic, Store};
 use crate::note::{self, MARGIN};
 use crate::styles::{self, Style};
-use crate::{fonts, pics, reminders};
+use crate::{docx, fonts, pics, reminders};
 
 /// 2026-11-11 10:00 UTC, fixed so the snaps don't change from run to run.
 const NOW: i64 = 1_794_391_200_000;
@@ -156,6 +156,11 @@ fn images(gl: &Gl, fonts: &egui::FontDefinitions, dir: &Path) -> Result<Vec<Stri
         note(3, Style::Index, "Pasted last week", vec![Pic { file: "gone.png".into(), w: 400, h: 300 }]),
     ];
     list[1].locked = true;
+    // The same images under every kind of markup, as a Word file to open and look at.
+    let mut sample = list[0].clone();
+    sample.text = SAMPLE.to_owned();
+    sample.images.push(list[2].images[0].clone());
+    docx::write(&dir.join("note.docx"), &sample, dir)?;
     let mut views: Vec<note::View> = list.iter().map(|_| note::View::default()).collect();
     sheet(gl, fonts, dir, &dir.join("images.png"), &mut list, &mut views)
 }

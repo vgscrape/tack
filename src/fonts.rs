@@ -19,6 +19,20 @@ const FACES: [(&str, &str); 10] = [
     ("sitka", "SitkaVF.ttf"),
 ];
 const FALLBACK: (&str, &str) = ("segoe-ui", "segoeui.ttf");
+
+/// The installed font's own name for one of `FACES`, for documents opened in other programs.
+pub fn word_name(face: &str) -> &'static str {
+    match face {
+        "segoe-var" => "Segoe UI Variable Text",
+        "ink-free" => "Ink Free",
+        "segoe-print" | "segoe-print-bold" => "Segoe Print",
+        "bahnschrift" => "Bahnschrift",
+        "consolas" | "consolas-bold" => "Consolas",
+        "courier" | "courier-bold" => "Courier New",
+        "sitka" => "Sitka Text",
+        _ => "Segoe UI",
+    }
+}
 /// Arrows, ballot boxes and the like that the text faces lack.
 const SYMBOLS: (&str, &str) = ("symbols", "seguisym.ttf");
 

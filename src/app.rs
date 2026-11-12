@@ -25,7 +25,7 @@ use crate::hub::{self, Hub, HubAct};
 use crate::markup::{self, Mark};
 use crate::model::{self, Note, PAPER_MAX, PAPER_MIN, Store};
 use crate::note::{self, Act, Cmd, Edge, MARGIN};
-use crate::{fonts, icon, pics, reminders, win};
+use crate::{docx, fonts, icon, pics, reminders, win};
 
 /// Saves come this long after the first unsaved change, so a burst of typing is one write.
 const SAVE_AFTER: Duration = Duration::from_millis(600);
@@ -787,6 +787,7 @@ impl App {
                 &PredefinedMenuItem::separator(),
                 &item("md", "Copy note as Markdown", true),
                 &item("txt", "Copy note as plain text", true),
+                &item("docx", "Save as Word document…", true),
                 &PredefinedMenuItem::separator(),
                 &item("list", "Notes list\tCtrl+H", true),
                 &item("delete", "Delete note\tCtrl+D", true),
@@ -857,6 +858,16 @@ impl App {
             "roll" => note.rolled = !note.rolled,
             "md" => nw.gui.ctx.copy_text(markup::to_markdown(&note.text)),
             "txt" => nw.gui.ctx.copy_text(markup::to_plain(&note.text)),
+            "docx" => {
+                let dialog = rfd::FileDialog::new().set_title("Save note as a Word document").set_file_name(docx::file_name(&title_of(note))).add_filter("Word document", &["docx"]);
+                let Some(path) = dialog.set_parent(&nw.gui.window).save_file() else { return };
+                let msg = match docx::write(&path, note, &self.dir) {
+                    Ok(0) => format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()),
+                    Ok(n) => format!("Saved, without {n} missing image{}", if n == 1 { "" } else { "s" }),
+                    Err(e) => format!("Couldn't save: {e}"),
+                };
+                nw.view.tell(&nw.gui.ctx, msg);
+            }
             "list" => {
                 self.open_hub(el);
                 return;
