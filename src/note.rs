@@ -18,7 +18,7 @@ use crate::icons::{self, Icon};
 use crate::markup::{self, Kind, Mark};
 use crate::model::{self, Note, Pic};
 use crate::paint::{self, Sheet};
-use crate::{pics, reminders};
+use crate::{pics, reminders, spell};
 use crate::styles::{self, Look, Style, with_alpha};
 
 pub const HEADER: f32 = 30.0;
@@ -64,6 +64,19 @@ pub struct View {
     textures: HashMap<String, Option<egui::TextureHandle>>,
     /// A short message across the bottom of the paper, until this egui time.
     notice: Option<(String, f64)>,
+    /// Cached spell-check results so we only re-check when the note's text or dictionary changes.
+    checked_text: String,
+    checked_rev: u64,
+    checked_on: bool,
+    mistakes: Vec<spell::Mistake>,
+}
+
+/// Live spell-checker handle passed into `note::ui` when spell check is on.
+#[derive(Clone, Copy)]
+pub struct Spell<'a> {
+    pub checker: &'a spell::Checker,
+    /// Bumped whenever a word is added or ignored, so open notes re-check.
+    pub rev: u64,
 }
 
 impl View {
@@ -96,6 +109,8 @@ pub enum Cmd {
     Wrap(&'static str),
     Lines(Mark),
     Tick,
+    /// Move the caret to this char index (e.g. after a right-click spelling fix).
+    Cursor(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +125,9 @@ pub enum Act {
     Drag,
     Resize(Edge),
     New,
-    /// Open the note's menu at this point, in points from the window's top-left.
-    Menu(Pos2),
+    /// Open the note's menu at this point, in points from the window's top-left, with the
+    /// misspelled word under the pointer if any.
+    Menu(Pos2, Option<spell::Mistake>),
     List,
     /// An image pasted with Ctrl+V, to store and add.
     PasteImage(Arc<egui::ColorImage>),
@@ -152,7 +168,7 @@ fn text_id(note: &Note) -> Id {
 
 /// Draws the whole note into `ui.max_rect()`, which is the window: paper plus shadow margin.
 /// `dir` is the data folder, where the note's images are.
-pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64, dir: &Path) -> Vec<Act> {
+pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64, dir: &Path, spell: Option<Spell<'_>>) -> Vec<Act> {
     let mut acts = Vec::new();
     let ctx = ui.ctx().clone();
     let look = note.style.look(note.tint.as_deref());
@@ -205,6 +221,7 @@ pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64, dir: &Path) -
         pos2(paper_rect.left() + look.inset_left, sheet.body_top(note.style)),
         pos2(paper_rect.right() - look.inset_right, paper_rect.bottom() - note.style.bottom_edge()),
     );
+    let mut hit_mistake: Option<spell::Mistake> = None;
     if !rolled {
         if view.ringing {
             let banner = Rect::from_min_max(pos2(paper_rect.left(), body.bottom() - BAR), pos2(paper_rect.right(), body.bottom()));
@@ -216,7 +233,7 @@ pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64, dir: &Path) -
         } else if view.form.is_some() {
             form(ui, note, view, body, &look, now);
         } else {
-            editor(ui, note, view, body, paper_rect, &look, dir, &mut acts);
+            editor(ui, note, view, body, paper_rect, &look, dir, spell, &mut hit_mistake, &mut acts);
         }
     }
 
@@ -245,7 +262,7 @@ pub fn ui(ui: &mut Ui, note: &mut Note, view: &mut View, now: i64, dir: &Path) -
         && let Some(at) = ui.input(|i| i.pointer.interact_pos())
         && paper_rect.contains(at)
     {
-        acts.push(Act::Menu(at));
+        acts.push(Act::Menu(at, hit_mistake));
     }
     if let Some(from) = view.shake_from {
         if ctx.input(|i| i.time) - from < SHAKE_S {
@@ -334,7 +351,7 @@ fn controls(ui: &Ui, note: &mut Note, view: &mut View, header: Rect, acts: &mut 
         note.open = false;
     }
     if next(ui, Icon::Dots, false, "Menu") {
-        acts.push(Act::Menu(pos2(header.right() - 4.0 - 2.0 * BUTTON.x, header.bottom())));
+        acts.push(Act::Menu(pos2(header.right() - 4.0 - 2.0 * BUTTON.x, header.bottom()), None));
     }
     if next(ui, Icon::Pin, note.on_top, if note.on_top { "Stop keeping on top" } else { "Keep on top" }) {
         note.on_top = !note.on_top;
@@ -421,6 +438,32 @@ fn baseline(ui: &Ui, look: &Look, scale: f32) -> f32 {
     g.rows.first().and_then(|r| r.row.glyphs.first().map(|gl| r.pos.y + gl.pos.y)).unwrap_or(look.line * scale * 0.75)
 }
 
+/// Wavy underline for misspelled words, scaled with the note's text size.
+fn draw_wave(p: &Painter, x0: f32, x1: f32, y: f32, scale: f32, color: Color32) {
+    if x1 - x0 < 2.0 {
+        return;
+    }
+    let step = (2.2 * scale).max(2.0);
+    let amp = (1.1 * scale).max(1.0);
+    let mut pts = Vec::with_capacity(((x1 - x0) / step) as usize + 2);
+    let mut x = x0;
+    let mut sign = 1.0f32;
+    pts.push(pos2(x, y + amp * sign));
+    while x < x1 {
+        let next = x + step;
+        sign = -sign;
+        if next <= x1 {
+            pts.push(pos2(next, y + amp * sign));
+        } else {
+            let t = (x1 - x) / step;
+            let prev = -sign;
+            pts.push(pos2(x1, y + amp * (prev + (sign - prev) * t)));
+        }
+        x = next;
+    }
+    p.add(Shape::line(pts, Stroke::new((1.15 * scale).max(1.0), color)));
+}
+
 fn set_selection(ctx: &egui::Context, id: Id, a: usize, b: usize) {
     let mut st = TextEditState::load(ctx, id).unwrap_or_default();
     st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
@@ -435,11 +478,23 @@ fn apply(text: &str, sel: (usize, usize), cmd: Cmd) -> Option<(String, (usize, u
             let line = markup::line_at(text, sel.0);
             matches!(line.kind, Kind::Check(_)).then(|| (markup::toggle_check(text, line.start), sel))
         }
+        Cmd::Cursor(at) => Some((text.to_owned(), (at, at))),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn editor(ui: &mut Ui, note: &mut Note, view: &mut View, body: Rect, paper: Rect, look: &Look, dir: &Path, acts: &mut Vec<Act>) {
+fn editor(
+    ui: &mut Ui,
+    note: &mut Note,
+    view: &mut View,
+    body: Rect,
+    paper: Rect,
+    look: &Look,
+    dir: &Path,
+    spell: Option<Spell<'_>>,
+    hit_mistake: &mut Option<spell::Mistake>,
+    acts: &mut Vec<Act>,
+) {
     let ctx = ui.ctx().clone();
     let tid = text_id(note);
     let editable = !note.locked;
@@ -519,13 +574,14 @@ fn editor(ui: &mut Ui, note: &mut Note, view: &mut View, body: Rect, paper: Rect
             }
         });
     }
-    if let Some(range) = sel {
-        for cmd in cmds {
-            let range = set.unwrap_or(range);
-            if let Some((t, s)) = apply(&note.text, range, cmd) {
-                note.text = t;
-                set = Some(s);
-            }
+    for cmd in cmds {
+        if let Cmd::Cursor(at) = cmd {
+            set = Some((at, at));
+        } else if let Some(range) = set.or(sel)
+            && let Some((t, s)) = apply(&note.text, range, cmd)
+        {
+            note.text = t;
+            set = Some(s);
         }
     }
     if let Some((a, b)) = set {
@@ -590,6 +646,63 @@ fn editor(ui: &mut Ui, note: &mut Note, view: &mut View, body: Rect, paper: Rect
             .show(ui);
         let galley_pos = out.galley_pos;
         debug_assert!((galley_pos - origin).length() < 0.5, "galley at {galley_pos:?}, ruling drawn from {origin:?}");
+
+        // Spell check: refresh cache on text/dictionary change, draw wavy red underlines, and note
+        // whether a right-click landed on a misspelled word.
+        if editable && let Some(sp) = spell {
+            if !view.checked_on || view.checked_text != note.text || view.checked_rev != sp.rev {
+                view.mistakes = sp.checker.check(&note.text);
+                view.checked_text = note.text.clone();
+                view.checked_rev = sp.rev;
+                view.checked_on = true;
+            }
+        } else if view.checked_on {
+            view.mistakes.clear();
+            view.checked_text.clear();
+            view.checked_on = false;
+        }
+        if !view.mistakes.is_empty() {
+            let typing_caret = out
+                .cursor_range
+                .filter(|r| focused && editable && r.primary == r.secondary)
+                .map(|r| r.primary.index.0);
+            let right_click = (editable && ui.input(|i| i.pointer.secondary_clicked()))
+                .then(|| ui.input(|i| i.pointer.interact_pos()))
+                .flatten()
+                .filter(|p| text_area.contains(*p));
+            let wave_color = with_alpha(tack_color(paint::is_dark(look)), 0.88);
+            let p = ui.painter();
+            let mut row_start = 0usize;
+            for row in &out.galley.rows {
+                let row_len = row.char_count_excluding_newline().0;
+                let row_end = row_start + row_len;
+                let top = galley_pos.y + row.min_y();
+                let bottom = galley_pos.y + row.max_y();
+                if bottom >= clip.top() && top <= clip.bottom() {
+                    for m in &view.mistakes {
+                        if m.end <= row_start || m.start >= row_end {
+                            continue;
+                        }
+                        let lo = m.start.max(row_start) - row_start;
+                        let hi = m.end.min(row_end) - row_start;
+                        if lo >= hi {
+                            continue;
+                        }
+                        let x0 = galley_pos.x + row.pos.x + row.x_offset(egui::text::CharIndex(lo));
+                        let x1 = galley_pos.x + row.pos.x + row.x_offset(egui::text::CharIndex(hi));
+                        let rect = Rect::from_min_max(pos2(x0, top), pos2(x1, bottom));
+                        if right_click.is_some_and(|pt| rect.expand2(vec2(2.0, 1.0)).contains(pt)) {
+                            *hit_mistake = Some(m.clone());
+                        }
+                        if !typing_caret.is_some_and(|c| c >= m.start && c <= m.end) {
+                            let y = (top + base + (2.0 * scale).max(1.5)).min(bottom - 1.0);
+                            draw_wave(p, x0, x1, y, scale, wave_color);
+                        }
+                    }
+                }
+                row_start += row.char_count_including_newline().0;
+            }
+        }
 
         // Checklist boxes, over the hidden "[ ] " prefixes. Added after the editor so they win the click.
         let size = (look.size * scale * 0.8).round();

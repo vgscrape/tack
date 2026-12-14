@@ -16,6 +16,7 @@ mod paint;
 mod pics;
 mod reminders;
 mod snap;
+mod spell;
 mod styles;
 mod win;
 

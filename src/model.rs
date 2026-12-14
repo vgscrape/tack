@@ -72,11 +72,12 @@ pub struct Settings {
     pub default_tint: Option<String>,
     /// The notes list window's outer x, y, width, height in physical pixels.
     pub hub: Option<[i32; 4]>,
+    pub spell_check: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { default_style: Style::Sticky, default_tint: Style::Sticky.tint_for(None), hub: None }
+        Settings { default_style: Style::Sticky, default_tint: Style::Sticky.tint_for(None), hub: None, spell_check: true }
     }
 }
 
@@ -211,11 +212,12 @@ impl Settings {
             let n: Vec<i32> = a.iter().filter_map(Value::as_f64).map(|f| f as i32).collect();
             <[i32; 4]>::try_from(n).ok()
         });
-        Settings { default_style: style, default_tint: style.tint_for(v.get("defaultTint").and_then(Value::as_str)), hub }
+        let spell_check = v.get("spellCheck").and_then(Value::as_bool) != Some(false);
+        Settings { default_style: style, default_tint: style.tint_for(v.get("defaultTint").and_then(Value::as_str)), hub, spell_check }
     }
 
     fn to_value(&self) -> Value {
-        json!({ "defaultStyle": self.default_style.id(), "defaultTint": self.default_tint, "hub": self.hub })
+        json!({ "defaultStyle": self.default_style.id(), "defaultTint": self.default_tint, "hub": self.hub, "spellCheck": self.spell_check })
     }
 }
 
@@ -382,7 +384,7 @@ mod tests {
         n.x = Some(-1200);
         n.y = Some(40);
         n.remind_at = Some(now() + 60_000);
-        let store = Store { notes: vec![n], settings: Settings { default_style: Style::Legal, default_tint: None, hub: Some([1, 2, 300, 400]) } };
+        let store = Store { notes: vec![n], settings: Settings { default_style: Style::Legal, default_tint: None, hub: Some([1, 2, 300, 400]), spell_check: false } };
         save(&dir, &store, now()).unwrap();
         let back = load(&dir, now()).unwrap();
         assert!(!back.fresh);

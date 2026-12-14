@@ -15,7 +15,7 @@ use crate::hub::{self, Hub};
 use crate::model::{DAY_MS, Note, Pic, Store};
 use crate::note::{self, MARGIN};
 use crate::styles::{self, Style};
-use crate::{docx, fonts, pics, reminders};
+use crate::{docx, fonts, pics, reminders, spell};
 
 /// 2026-11-11 10:00 UTC, fixed so the snaps don't change from run to run.
 const NOW: i64 = 1_794_391_200_000;
@@ -74,13 +74,15 @@ impl ApplicationHandler for Snap {
 
 fn render_all(gl: &Gl, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let fonts = fonts::definitions()?;
+    let checker = spell::Checker::new();
+    let sp = checker.as_ref().map(|checker| note::Spell { checker, rev: 0 });
     let mut problems = Vec::new();
 
     let mut list = notes();
     let mut views: Vec<note::View> = list.iter().map(|_| note::View::default()).collect();
     // The first note is mid-edit, to show the caret's line with its markers and the format bar.
     views[0].focus = true;
-    problems.extend(sheet(gl, &fonts, dir, &dir.join("papers.png"), &mut list, &mut views)?);
+    problems.extend(sheet(gl, &fonts, dir, &dir.join("papers.png"), &mut list, &mut views, sp)?);
 
     // Every Sticky colour, a hand-mixed one, and the picker open on its presets and its mixer.
     let tints: Vec<&str> = Style::Sticky.tints().iter().map(|t| t.id).chain(["#3d7f8c"]).collect();
@@ -108,9 +110,10 @@ fn render_all(gl: &Gl, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut mixer = note::View::default();
     mixer.mix_from(Color32::from_rgb(0x3d, 0x7f, 0x8c));
     views.push(mixer);
-    problems.extend(sheet(gl, &fonts, dir, &dir.join("stickies.png"), &mut list, &mut views)?);
+    problems.extend(sheet(gl, &fonts, dir, &dir.join("stickies.png"), &mut list, &mut views, sp)?);
 
-    problems.extend(images(gl, &fonts, dir)?);
+    problems.extend(images(gl, &fonts, dir, sp)?);
+    problems.extend(spelling(gl, &fonts, dir, sp)?);
 
     let mut store = Store { notes: notes(), ..Default::default() };
     store.notes[2].remind_at = reminders::presets(NOW).first().map(|p| p.at);
@@ -131,7 +134,7 @@ fn render_all(gl: &Gl, dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Notes holding images: one over text, two stacked on a locked note, one tall enough to scroll
 /// the text away, and one whose file has gone.
-fn images(gl: &Gl, fonts: &egui::FontDefinitions, dir: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+fn images(gl: &Gl, fonts: &egui::FontDefinitions, dir: &Path, spell: Option<note::Spell<'_>>) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     // Stored names are random, so clear the last run's.
     match std::fs::remove_dir_all(dir.join(pics::DIR)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -162,7 +165,35 @@ fn images(gl: &Gl, fonts: &egui::FontDefinitions, dir: &Path) -> Result<Vec<Stri
     sample.images.push(list[2].images[0].clone());
     docx::write(&dir.join("note.docx"), &sample, dir)?;
     let mut views: Vec<note::View> = list.iter().map(|_| note::View::default()).collect();
-    sheet(gl, fonts, dir, &dir.join("images.png"), &mut list, &mut views)
+    sheet(gl, fonts, dir, &dir.join("images.png"), &mut list, &mut views, spell)
+}
+
+/// Four papers (light and dark) with typos, bold typos, a repeated word and a URL that stays clean.
+fn spelling(gl: &Gl, fonts: &egui::FontDefinitions, dir: &Path, spell: Option<note::Spell<'_>>) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    const TYPOS: &str = "**Grocrey list**
+[ ] Fresh **tomatos**
+[ ] Pick up the the bread
+• Remembr *avacados*
+https://exampel.org/tyop";
+    let mut list: Vec<Note> = [
+        (Style::Sticky, Some("yellow")),
+        (Style::Sticky, Some("black")),
+        (Style::Legal, None),
+        (Style::Chalk, None),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (style, tint))| {
+        let mut n = Note::blank(NOW, style, tint);
+        n.id = format!("snap-spell-{i}");
+        n.text = TYPOS.to_owned();
+        n.w = PAPER;
+        n.h = PAPER;
+        n
+    })
+    .collect();
+    let mut views: Vec<note::View> = list.iter().map(|_| note::View::default()).collect();
+    sheet(gl, fonts, dir, &dir.join("spell.png"), &mut list, &mut views, spell)
 }
 
 /// A sky, a sun and two hills, so a misplaced or stretched image is easy to spot in the snap.
@@ -193,7 +224,7 @@ fn landscape(w: u32, h: u32) -> Vec<u8> {
 /// Draws each note in its own window-sized cell, `COLS` across, writes the sheet to `path`, and
 /// returns what `check_papers` finds wrong.
 /// `data` stands in for the data folder, where notes find their images.
-fn sheet(gl: &Gl, fonts: &egui::FontDefinitions, data: &Path, path: &Path, list: &mut [Note], views: &mut [note::View]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+fn sheet(gl: &Gl, fonts: &egui::FontDefinitions, data: &Path, path: &Path, list: &mut [Note], views: &mut [note::View], spell: Option<note::Spell<'_>>) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     // One cell size fits all, from the largest paper (an open picker grows its note).
     let paper = list.iter().zip(views.iter()).map(|(n, v)| note::paper_size(n, v)).fold(Vec2::ZERO, Vec2::max);
     let cell = (paper.x.max(paper.y) + 2.0 * MARGIN).ceil();
@@ -203,7 +234,7 @@ fn sheet(gl: &Gl, fonts: &egui::FontDefinitions, data: &Path, path: &Path, list:
         for (i, (n, view)) in list.iter_mut().zip(views.iter_mut()).enumerate() {
             let at = pos2((i % COLS) as f32 * cell, (i / COLS) as f32 * cell);
             let rect = Rect::from_min_size(at, vec2(cell, cell));
-            ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(i), |ui| note::ui(ui, n, view, NOW, data));
+            ui.scope_builder(UiBuilder::new().max_rect(rect).id_salt(i), |ui| note::ui(ui, n, view, NOW, data, spell));
         }
     });
     gfx::write_png(path, size, &rgba)?;

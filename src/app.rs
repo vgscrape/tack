@@ -25,7 +25,7 @@ use crate::hub::{self, Hub, HubAct};
 use crate::markup::{self, Mark};
 use crate::model::{self, Note, PAPER_MAX, PAPER_MIN, Store};
 use crate::note::{self, Act, Cmd, Edge, MARGIN};
-use crate::{docx, fonts, icon, pics, reminders, win};
+use crate::{docx, fonts, icon, pics, reminders, spell, win};
 
 /// Saves come this long after the first unsaved change, so a burst of typing is one write.
 const SAVE_AFTER: Duration = Duration::from_millis(600);
@@ -82,6 +82,15 @@ struct HotKeys {
     show: u32,
 }
 
+/// The misspelled word and suggestions offered by the last right-click menu, so menu item IDs
+/// stay simple indices and work for words containing any characters.
+struct MenuSpell {
+    note_id: String,
+    mistake: spell::Mistake,
+    word: String,
+    suggestions: Vec<String>,
+}
+
 pub struct App {
     dir: PathBuf,
     store: Store,
@@ -93,7 +102,11 @@ pub struct App {
     hub: Option<HubWin>,
     tray: Option<TrayIcon>,
     tray_startup: Option<CheckMenuItem>,
+    tray_spell: Option<CheckMenuItem>,
     hotkeys: Option<HotKeys>,
+    spell: Option<spell::Checker>,
+    spell_rev: u64,
+    menu_spell: Option<MenuSpell>,
     problem: Option<String>,
     save_at: Option<Instant>,
     save_error: Option<String>,
@@ -146,7 +159,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         hub: None,
         tray: None,
         tray_startup: None,
+        tray_spell: None,
         hotkeys: None,
+        spell: None,
+        spell_rev: 0,
+        menu_spell: None,
         problem: None,
         save_at: None,
         save_error: None,
@@ -344,10 +361,11 @@ impl App {
         let note = &mut self.store.notes[k];
         let nw = &mut self.notes[i];
         let dir = &self.dir;
+        let spell = self.store.settings.spell_check.then_some(self.spell.as_ref()).flatten().map(|checker| note::Spell { checker, rev: self.spell_rev });
         let mut acts = Vec::new();
         // Extended, not assigned: when egui runs a second pass it has already taken the frame's
         // events, so a paste or a drop only shows up in the first.
-        nw.gui.run(|ui| acts.extend(note::ui(ui, note, &mut nw.view, now, dir)));
+        nw.gui.run(|ui| acts.extend(note::ui(ui, note, &mut nw.view, now, dir, spell)));
         let paper = note::paper_size(note, &nw.view);
         let t = nw.gui.ctx.input(|inp| inp.time);
         let reach = ((MARGIN - 2.0) / paper.y.max(paper.x / 2.0)).clamp(0.0, 1.0).asin();
@@ -399,8 +417,8 @@ impl App {
                 Act::Resize(edge) => self.start_drag(&id, Some(edge)),
                 Act::New => self.new_note(el, Some(&id)),
                 Act::List => self.open_hub(el),
-                Act::Menu(at) if !closing => self.note_menu(&id, at),
-                Act::Menu(_) => {}
+                Act::Menu(at, mistake) if !closing => self.note_menu(&id, at, mistake),
+                Act::Menu(_, _) => {}
                 Act::PasteImage(img) => {
                     let [w, h] = img.size;
                     let rgba = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
@@ -670,16 +688,29 @@ impl App {
 
     // ---- tray, hotkeys, menus ----
 
+    fn set_spell_check(&mut self, on: bool) {
+        self.store.settings.spell_check = on;
+        if let Some(c) = &self.tray_spell {
+            c.set_checked(on);
+        }
+        for nw in &self.notes {
+            nw.gui.window.request_redraw();
+        }
+        self.dirty();
+    }
+
     fn build_tray(&mut self) {
         let menu = Menu::new();
         let startup = CheckMenuItem::with_id("tray:startup", "Start with Windows", true, self.startup, None);
-        let items: [&dyn IsMenuItem; 9] = [
+        let spell = CheckMenuItem::with_id("tray:spell", "Spell check", self.spell.is_some(), self.store.settings.spell_check, None);
+        let items: [&dyn IsMenuItem; 10] = [
             &MenuItem::with_id("tray:new", "New note\tCtrl+Alt+N", true, None),
             &MenuItem::with_id("tray:list", "Notes list", true, None),
             &MenuItem::with_id("tray:show", "Bring notes forward\tCtrl+Alt+S", true, None),
             &MenuItem::with_id("tray:hide", "Hide all notes", true, None),
             &MenuItem::with_id("tray:lineup", "Line up notes", true, None),
             &PredefinedMenuItem::separator(),
+            &spell,
             &startup,
             &PredefinedMenuItem::separator(),
             &MenuItem::with_id("tray:quit", "Quit Tack", true, None),
@@ -692,6 +723,7 @@ impl App {
             Ok(t) => {
                 self.tray = Some(t);
                 self.tray_startup = Some(startup);
+                self.tray_spell = Some(spell);
             }
             Err(e) => self.problem = Some(format!("No tray icon: {e}")),
         }
@@ -738,8 +770,9 @@ impl App {
         }
     }
 
-    fn note_menu(&mut self, id: &str, at: Pos2) {
+    fn note_menu(&mut self, id: &str, at: Pos2, mistake: Option<spell::Mistake>) {
         let (Some(i), Some(k)) = (self.win_index(id), self.note_index(id)) else { return };
+        self.menu_spell = None;
         let note = &self.store.notes[k];
         let now = now_ms();
         let cmd = |c: &str| format!("n|{id}|{c}");
@@ -770,6 +803,46 @@ impl App {
             Ok(())
         })();
         let menu = Menu::new();
+        if result.is_ok()
+            && edit
+            && self.store.settings.spell_check
+            && let Some(m) = mistake
+            && let Some(checker) = self.spell.as_ref()
+        {
+            let word = spell::slice_chars(&note.text, m.start, m.end).to_owned();
+            if !word.is_empty() {
+                result = (|| -> Result<(), tray_icon::menu::Error> {
+                    let suggestions = if m.action == spell::Action::Delete {
+                        menu.append(&item("spell:del", "Delete repeated word", true))?;
+                        Vec::new()
+                    } else {
+                        let mut s = checker.suggest(&word, 6);
+                        if let Some(rep) = &m.replacement
+                            && !rep.is_empty()
+                            && !s.iter().any(|x| x == rep)
+                        {
+                            s.insert(0, rep.clone());
+                            s.truncate(6);
+                        }
+                        if s.is_empty() {
+                            menu.append(&item("spell:none", "No spelling suggestions", false))?;
+                        } else {
+                            for (idx, sug) in s.iter().enumerate() {
+                                menu.append(&item(&format!("spell:{idx}"), sug, true))?;
+                            }
+                        }
+                        menu.append(&PredefinedMenuItem::separator())?;
+                        menu.append(&item("spell:add", "Add to dictionary", true))?;
+                        s
+                    };
+                    menu.append(&item("spell:ignore", "Ignore", true))?;
+                    menu.append(&PredefinedMenuItem::separator())?;
+                    self.menu_spell = Some(MenuSpell { note_id: id.to_owned(), mistake: m, word, suggestions });
+                    Ok(())
+                })();
+            }
+        }
+        let spell_toggle = CheckMenuItem::with_id(cmd("spell"), "Spell check", self.spell.is_some(), self.store.settings.spell_check, None);
         if result.is_ok() {
             result = menu.append_items(&[
                 &item("cut", "Cut\tCtrl+X", edit),
@@ -784,6 +857,8 @@ impl App {
                 &check("fade", "Fade when idle", note.fade),
                 &check("lock", "Lock", note.locked),
                 &check("roll", "Roll up", note.rolled),
+                &PredefinedMenuItem::separator(),
+                &spell_toggle,
                 &PredefinedMenuItem::separator(),
                 &item("md", "Copy note as Markdown", true),
                 &item("txt", "Copy note as plain text", true),
@@ -816,6 +891,7 @@ impl App {
                     }
                 }
                 "lineup" => self.line_up(),
+                "spell" => self.set_spell_check(!self.store.settings.spell_check),
                 "startup" => self.set_startup(!self.startup),
                 "quit" => self.quit(el),
                 _ => {}
@@ -826,6 +902,60 @@ impl App {
         let (Some("n"), Some(nid), Some(c)) = (parts.next(), parts.next(), parts.next()) else { return };
         let (Some(i), Some(k)) = (self.win_index(nid), self.note_index(nid)) else { return };
         let nid = nid.to_owned();
+        if c == "spell" {
+            self.set_spell_check(!self.store.settings.spell_check);
+            return;
+        }
+        if let Some(sc) = c.strip_prefix("spell:") {
+            let Some(ms) = self.menu_spell.take().filter(|ms| ms.note_id == nid) else { return };
+            match sc {
+                "add" | "ignore" => {
+                    if let Some(checker) = &self.spell {
+                        if sc == "add" {
+                            checker.add(&ms.word);
+                        } else {
+                            checker.ignore(&ms.word);
+                        }
+                        self.spell_rev += 1;
+                        for nw in &self.notes {
+                            nw.gui.window.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                "del" => {
+                    let note = &mut self.store.notes[k];
+                    if !note.locked && spell::slice_chars(&note.text, ms.mistake.start, ms.mistake.end) == ms.word {
+                        let (t, pos) = spell::delete_repeated(&note.text, ms.mistake.start, ms.mistake.end);
+                        note.text = t;
+                        note.updated_at = now;
+                        self.notes[i].gui.window.set_title(&title_of(note));
+                        self.notes[i].view.pending.push(Cmd::Cursor(pos));
+                        self.notes[i].gui.window.request_redraw();
+                        self.dirty();
+                        self.redraw_hub();
+                    }
+                    return;
+                }
+                idx => {
+                    if let Ok(idx) = idx.parse::<usize>()
+                        && let Some(rep) = ms.suggestions.get(idx)
+                    {
+                        let note = &mut self.store.notes[k];
+                        if !note.locked && spell::slice_chars(&note.text, ms.mistake.start, ms.mistake.end) == ms.word {
+                            note.text = spell::replace_chars(&note.text, ms.mistake.start, ms.mistake.end, rep);
+                            note.updated_at = now;
+                            self.notes[i].gui.window.set_title(&title_of(note));
+                            self.notes[i].view.pending.push(Cmd::Cursor(ms.mistake.start + rep.chars().count()));
+                            self.notes[i].gui.window.request_redraw();
+                            self.dirty();
+                            self.redraw_hub();
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         let note = &mut self.store.notes[k];
         let nw = &mut self.notes[i];
         let event = |nw: &mut NoteWin, e: egui::Event| nw.gui.state.egui_input_mut().events.push(e);
@@ -950,6 +1080,7 @@ impl ApplicationHandler<UserEvent> for App {
         let (gl, anchor) = Gl::new(el, attrs);
         self.gl = Some(gl);
         self._anchor = Some(anchor);
+        self.spell = spell::Checker::new();
         self.build_tray();
         self.register_hotkeys();
         if self.fresh {
